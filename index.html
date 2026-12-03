@@ -2914,18 +2914,19 @@
   AppStats.addMenuItem({ container:'#acctRoot .acct-menu', before:'[data-act="logout"]', label:'📊 Statistics' });
 })();
 </script>
+<script>window.SIMP_EXPECT = (/[?&]admin([=&]|$)/.test(location.search) || /[?&]preview=1\b/.test(location.search)) ? '__off__' : 'portfoliofit';</script>
+<script src="/simulation/prefill.js?v=20261203-profile"></script>
 <!-- Shared built-in defaults (must load before experiment.js and admin.js). -->
 <script src="pf-defaults.js" defer></script>
 <!-- Anonymous play layer — the DEFAULT experience; off only for ?admin / ?classic. -->
-<script src="experiment.js" defer></script>
+<script src="experiment.js?v=20261203-profile" defer></script>
 <!-- Admin panel — only activates with ?admin (requires admin@admin.com). -->
-<script src="admin.js" defer></script>
+<script src="admin.js?v=20261203-profile" defer></script>
 
 <!-- Simulation Platform prefill (inert outside a platform launch): fills the
      post-training Registration form from the student's saved platform details. -->
 <!-- Off on the admin views and in a test round (?preview=1), where the sandbox
      fills the registration form with its own random data. -->
-<script>window.SIMP_EXPECT = (/[?&]admin([=&]|$)/.test(location.search) || /[?&]preview=1\b/.test(location.search)) ? '__off__' : 'portfoliofit';</script>
-<script src="/simulation/prefill.js" defer></script>
+
 </body>
 </html>

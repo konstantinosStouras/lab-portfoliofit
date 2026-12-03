@@ -401,7 +401,13 @@
     // Use a NAMED app ('portfoliofit') so the experiment coexists with the page's
     // existing DEFAULT Firebase app (the snake/Account login) instead of colliding
     // with it (app/duplicate-app) or accidentally reusing snake's project.
+    var launch = simpHandoff();
     var APP_NAME = 'portfoliofit';
+    if (launch) {
+      var key = JSON.stringify([launch.profile.studentId, launch.profile.email, launch.session].map(function (v) { return String(v || '').trim().toLowerCase(); }));
+      var hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
+      APP_NAME += '-platform-' + Array.from(new Uint8Array(hash)).map(function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+    }
     var app;
     try { app = appM.getApp(APP_NAME); }
     catch (e) { app = appM.initializeApp(FIREBASE_CONFIG, APP_NAME); }
@@ -653,7 +659,8 @@
     if (!r.ok) return { ok: false, notFound: !!r.notFound };
     if (r.status === 'closed') return { ok: false, closed: true };
     S.sessionId = sid;
-    await createParticipant();
+    try { await createParticipant(); }
+    catch (e) { console.warn('[PFX] participant create failed', e); return { ok: false }; }
     return { ok: true };
   }
 
@@ -664,15 +671,21 @@
   async function createParticipant() {
     if (!fb || !S.user || S.offline) return;
     var label = 'anon-' + S.user.uid.slice(0, 6);
-    try {
-      await fb.F.setDoc(fb.F.doc(fb.db, 'participants', S.user.uid), {
+    var payload = {
         uid: S.user.uid, anonymous: true, sessionId: S.sessionId || null,
         anonymousLabel: label, status: 'joined',
         createdAt: fb.F.serverTimestamp(), updatedAt: fb.F.serverTimestamp()
-      }, { merge: true });
-      S.participant = { anonymousLabel: label, sessionId: S.sessionId || null, status: 'joined' };
-      renderTopbar();
-    } catch (e) { console.warn('[PFX] participant create failed', e); }
+    };
+    var platform = simpProfile();
+    if (platform) {
+      payload.platform = platform;
+      payload.studentId = platform.studentId || null;
+      payload.name = platform.name || '';
+      payload.email = platform.email || '';
+    }
+    await fb.F.setDoc(fb.F.doc(fb.db, 'participants', S.user.uid), payload, { merge: true });
+    S.participant = payload;
+    renderTopbar();
   }
 
   // ---- Phase: training --------------------------------------------------
@@ -867,16 +880,27 @@
   // form from that data and show ONLY what the platform can't supply.
   // Consent checkboxes are carried as ticked too (the platform's terms cover
   // them — per the study owner), stamped consentVia on the participant doc.
+  var platformHandoff;
   function simpHandoff() {
     // A test round rehearses the standalone flow with its own random data, so a
     // real platform launch still in this browser must not answer its form.
     if (PREVIEW) return null;
+    if (platformHandoff !== undefined) return platformHandoff;
+    if (window.simpReadHandoff) return (platformHandoff = window.simpReadHandoff('portfoliofit'));
     try {
       var h = JSON.parse(localStorage.getItem('simp:handoff:v1') || 'null');
-      if (!h || h.sim !== 'portfoliofit' || !h.profile) return null;
+      if (!h || h.v === 2 || h.sim !== 'portfoliofit' || !h.profile) return null;
       if (Date.now() - (h.ts || 0) > 6 * 60 * 60 * 1000) return null;
-      return h;
+      return (platformHandoff = h);
     } catch (e) { return null; }
+  }
+  function simpProfile() {
+    var h = simpHandoff(); if (!h) return null;
+    var out = { source: 'simulation-platform', sim: h.sim, session: h.session || null, launchId: h.launchId || null, uid: h.uid || null };
+    ['name','email','studentId','age','gender','nationality','country','levelOfStudy','workExperience','occupation','industry','englishFluency','createdAt','updatedAt'].forEach(function (k) {
+      if (h.profile[k] != null) out[k] = String(h.profile[k]);
+    });
+    return out;
   }
   var SIMP_ID_MAP = { studentId: 'studentId', age: 'age', gender: 'gender', nationality: 'nationality',
     country: 'country', levelOfStudy: 'levelOfStudy', workExperience: 'workExperience',
@@ -934,9 +958,16 @@
       // it silently and go straight from training into the main game.
       var regAll = simpCoerce(questions, pre);
       (async function () {
+        try {
         await saveRegistration(regAll, carriedConsent, carriedConsent);
         logEvent('registration_submit', { studentId: regAll.studentId || null, silent: true });
         startMain();
+        } catch (e) {
+          showOverlay(card('Registration not saved', [
+            el('p', { text: 'Please check your connection and try again. Your challenge has not started yet.' }),
+            el('button', { class: 'pfx-btn', on: { click: showRegistration } }, ['Try again'])
+          ]));
+        }
       })();
       return;
     }
@@ -992,9 +1023,14 @@
         if (!consentBoxes[c].checked) { err.textContent = 'Please accept all consent statements to continue.'; return; }
       }
       submit.setAttribute('disabled', 'true'); submit.textContent = 'Saving…';
-      await saveRegistration(reg, consentBoxes.length > 0 || carriedConsent, carriedConsent);
-      logEvent('registration_submit', { studentId: reg.studentId || null });
-      startMain();
+      try {
+        await saveRegistration(reg, consentBoxes.length > 0 || carriedConsent, carriedConsent);
+        logEvent('registration_submit', { studentId: reg.studentId || null });
+        startMain();
+      } catch (e) {
+        submit.removeAttribute('disabled'); submit.textContent = 'Submit and Start Challenge';
+        err.textContent = 'Your registration could not be saved. Please check your connection and try again.';
+      }
     }
   }
 
@@ -1002,17 +1038,20 @@
   // p.studentId, p.consentGiven). consentGiven is recorded when consent
   // statements were shown and ticked, or carried from a platform launch —
   // the latter also stamps consentVia so the data shows HOW consent was
-  // given. Non-fatal: a write hiccup must not strand the player.
+  // given. A failed save stays on registration with a retry action: gameplay
+  // must never start while its identifying registration is still unsaved.
   async function saveRegistration(reg, consented, viaPlatform) {
-    S.participant = Object.assign({}, S.participant, { registration: reg, studentId: reg.studentId || null });
-    if (consented) S.participant.consentGiven = true;
-    if (!fb || !S.user || S.offline) return;
-    var payload = { registration: reg, studentId: reg.studentId || null, updatedAt: fb.F.serverTimestamp() };
+    var platform = simpProfile();
+    var payload = { registration: reg, studentId: (platform && platform.studentId) || reg.studentId || null };
+    if (platform) { payload.platform = platform; payload.name = platform.name || ''; payload.email = platform.email || ''; }
     if (consented) { payload.consentGiven = true; payload.consentTimestamp = new Date().toISOString(); }
     if (consented && viaPlatform) payload.consentVia = 'simulation-platform';
-    try {
+    if (!PREVIEW) {
+      if (!fb || !S.user || S.offline) throw new Error('Registration requires a connection');
+      payload.updatedAt = fb.F.serverTimestamp();
       await fb.F.setDoc(fb.F.doc(fb.db, 'participants', S.user.uid), payload, { merge: true });
-    } catch (e) { console.warn('[PFX] registration save failed', e); }
+    }
+    S.participant = Object.assign({}, S.participant, payload);
   }
 
   // Load this anonymous player's existing participant record (used on reload to

@@ -1120,7 +1120,7 @@
     } catch (e) {}
   }
   function whoOf(p) { return p.anonymousLabel || p.participantId || p.email || p._id; }
-  function sidOf(p) { return p.studentId || (p.registration && p.registration.studentId) || ''; }
+  function sidOf(p) { return (p.platform && p.platform.studentId) || p.studentId || (p.registration && p.registration.studentId) || ''; }
   // Value/Resource (ROI) derived from a metrics snapshot, and a generic KPI reader
   // ('' when absent) — used to lay out the before↔after KPI columns of the Play log.
   function vprOf(m) { return (m && m.cost > 0) ? Math.round((m.value / m.cost) * 100) / 100 : ''; }
@@ -1197,6 +1197,9 @@
     var pRows = data.partInfo.map(function (p) {
       var reg = p.registration || {};
       var row = { 'Player': whoOf(p), 'University Student ID': sidOf(p), 'Session': p.sessionId || '', 'Status': p.status || '', 'Consent': p.consentGiven === true ? 'yes' : '', 'Started': fmtTs(p.createdAt) };
+      ['name','email','studentId','age','gender','nationality','country','levelOfStudy','workExperience','occupation','industry','englishFluency','createdAt','updatedAt','uid'].forEach(function (key) {
+        row['platform_' + key] = p.platform && p.platform[key] != null ? p.platform[key] : '';
+      });
       regList.forEach(function (q) { if (q.id === 'studentId') return; row[q.label || q.id] = (reg[q.id] != null ? reg[q.id] : ''); });
       Object.keys(reg).forEach(function (kk) { if (kk === 'studentId') return; var covered = regList.some(function (q) { return q.id === kk; }); if (!covered) row['reg_' + kk] = (reg[kk] && typeof reg[kk] === 'object') ? JSON.stringify(reg[kk]) : reg[kk]; });
       var st = p.stats || {};
