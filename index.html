@@ -1132,7 +1132,7 @@
 
     // Build and start a round from an explicit puzzle. Used by random
     // generation (newGame) and by admin-frozen puzzles (loadPuzzleSpec).
-    function startRound(diff, puzzle, kappa, tilings, bestValue, limit) {
+    function startRound(diff, puzzle, kappa, tilings, bestValue, limit, resuming) {
       // Each brick takes this puzzle's value (older specs without per-puzzle
       // values fall back to the library defaults). The placement data (pd) is
       // built from these values so kappa / ratios / Net Value all match.
@@ -1171,7 +1171,7 @@
         bestFullNet: null,
         cs: cellSize(puzzle.rows, puzzle.cols)
       };
-      sessionRounds++;
+      if(!resuming)sessionRounds++;
       lastAction = Date.now(); lastCheer = 0; lastIdle = 0;
       if (nudgeEl) nudgeEl.className = 'nudge';
       renderBoard();
@@ -1182,7 +1182,7 @@
       resetTools();          // calculator + notes are per-puzzle: clear them each round
       resetTimer();
       startTimer();
-      pfEmit('round_start', { diff: diff, kappa: state.kappa, bestValue: state.bestValue, round: sessionRounds, board: pfBoardMatrix(), metrics: pfMetrics() });
+      if(!resuming)pfEmit('round_start', { diff: diff, kappa: state.kappa, bestValue: state.bestValue, round: sessionRounds, board: pfBoardMatrix(), metrics: pfMetrics() });
     }
 
     // Serialize a freshly generated puzzle so the admin can preview / freeze it.
@@ -1197,10 +1197,10 @@
       };
     }
     // Start a round from a frozen puzzle spec (region stored as an array).
-    function loadPuzzleSpec(spec, limit) {
+    function loadPuzzleSpec(spec, limit, resuming) {
       if (!spec) return;
       const puzzle = { rows: spec.rows, cols: spec.cols, region: new Set(spec.region), values: spec.values, solution: spec.solution || [] };
-      startRound(spec.diff, puzzle, spec.kappa, spec.tilings, spec.bestValue, limit);
+      startRound(spec.diff, puzzle, spec.kappa, spec.tilings, spec.bestValue, limit, resuming);
     }
     // Load a puzzle for admin EVALUATION only — builds state and renders, but
     // never starts the timer. Lets the admin open the solutions / kappa proof.
@@ -2300,6 +2300,8 @@
       return best[0] + ',' + best[1];
     }
     window.PFGame = {
+      checkpoint:function(){if(!state||state.ended)return null;return{spec:{diff:state.diff,rows:state.rows,cols:state.cols,region:Array.from(state.region),values:state.values,solution:state.solution,kappa:state.kappa,tilings:state.tilings,bestValue:state.bestValue},limit:roundLimit(),elapsed:timer.elapsed,pieces:state.pieces.map(p=>({name:p.name,oriIndex:p.oriIndex,cells:p.placedCells||[]})),fullCovers:state.fullCovers,bestFullNet:state.bestFullNet,wasFull:state.wasFull,wasOptimal:state.wasOptimal,milestones:Array.from(state.milestones),timeNudges:Array.from(state.timeNudges),notes:notesData,noteDraft:$('#notesInput').value};},
+      restoreCheckpoint:function(saved){loadPuzzleSpec(saved.spec,saved.limit,true);const occupied=new Map();for(const item of saved.pieces||[]){const piece=state.pieces.find(p=>p.name===item.name);if(!piece)throw Error('Saved brick is unavailable.');piece.oriIndex=item.oriIndex||0;piece.placedCells=item.cells||[];piece.placed=piece.placedCells.length>0;for(const cell of piece.placedCells){const key=cell.join(',');if(!state.region.has(key)||occupied.has(key))throw Error('Saved portfolio requires instructor review.');occupied.set(key,piece.id);}}state.occupied=occupied;state.fullCovers=saved.fullCovers||0;state.bestFullNet=saved.bestFullNet??null;state.wasFull=!!saved.wasFull;state.wasOptimal=!!saved.wasOptimal;state.milestones=new Set(saved.milestones||[]);state.timeNudges=new Set(saved.timeNudges||[]);timer.elapsed=Math.max(0,Number(saved.elapsed)||0);timer.start=Date.now()-timer.elapsed*1000;notesData=saved.notes||[];renderNotes();$('#notesInput').value=saved.noteDraft||'';renderBoard();renderTray();renderKPIs();pfEmit('round_resume',{metrics:pfMetrics(),board:pfBoardMatrix()});},
       newGame: function (diff, limit) { newGame(diff || 'easy', limit); },
       restart: function () { var b = $('#restartBtn'); if (b) b.click(); },
       endRound: function () { endRound(); },
@@ -2915,13 +2917,14 @@
 })();
 </script>
 <script>window.SIMP_EXPECT = (/[?&]admin([=&]|$)/.test(location.search) || /[?&]preview=1\b/.test(location.search)) ? '__off__' : 'portfoliofit';</script>
-<script src="/simulation/prefill.js?v=20261203-profile"></script>
+<script src="/simulation/prefill.js?v=20261204-reopen"></script>
+<script src="/simulation/resume.js?v=20261204-reopen"></script>
 <!-- Shared built-in defaults (must load before experiment.js and admin.js). -->
 <script src="pf-defaults.js" defer></script>
 <!-- Anonymous play layer — the DEFAULT experience; off only for ?admin / ?classic. -->
-<script src="experiment.js?v=20261203-profile" defer></script>
+<script src="experiment.js?v=20261204-reopen" defer></script>
 <!-- Admin panel — only activates with ?admin (requires admin@admin.com). -->
-<script src="admin.js?v=20261203-profile" defer></script>
+<script src="admin.js?v=20261204-reopen" defer></script>
 
 <!-- Simulation Platform prefill (inert outside a platform launch): fills the
      post-training Registration form from the student's saved platform details. -->

@@ -558,6 +558,11 @@
   }
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]; }); }
 
+  var participantWrite=Promise.resolve();
+  function writeParticipant(patch,options,round){
+    if(!simpHandoff())return fb.F.setDoc(fb.F.doc(fb.db,'participants',S.user.uid),patch,options||{merge:true});
+    var work=participantWrite.catch(function(){}).then(async function(){var expected=S.revision||0;await fb.F.runTransaction(fb.db,async function(tx){var ref=fb.F.doc(fb.db,'participants',S.user.uid),snap=await tx.get(ref),actual=snap.exists()?(snap.data().resumeRevision||0):0;if(actual!==expected)throw Error('Another tab saved newer progress. Close other PortfolioFit tabs and reload.');if(round){var rr=fb.F.doc(fb.db,'participants',S.user.uid,'rounds','round-'+round.index),prior=await tx.get(rr);if(!prior.exists())tx.set(rr,round);}tx.set(ref,Object.assign({},patch,{resumeRevision:actual+1}),{merge:true});});S.revision=expected+1;});participantWrite=work;return work;
+  }
   // ---- Screen helpers ---------------------------------------------------
   function card(title, kids) {
     return el('div', { class: 'pfx-card' }, [el('h2', { text: title })].concat(kids || []));
@@ -627,7 +632,7 @@
             : 'Could not start just now. Please check your connection and try again.');
         return;
       }
-      startTraining();
+      if(res.resumed)resumeFlow();else startTraining();
     }
   }
 
@@ -655,13 +660,15 @@
       try { S.user = (await fb.A.signInAnonymously(fb.auth)).user; }
       catch (e) { console.warn('[PFX] anonymous sign-in failed', e); S.offline = true; return { ok: false }; }
     }
+    if(simpHandoff()){try{var identity=await SimpResume.token({simulation:'portfoliofit',project:FIREBASE_CONFIG.projectId,session:sid});S.user=(await fb.A.signInWithCustomToken(fb.auth,identity.customToken)).user;S.participant=null;S.revision=0;await loadParticipant();}catch(error){return{ok:false};}}
     var r = await loadConfig(sid);
     if (!r.ok) return { ok: false, notFound: !!r.notFound };
     if (r.status === 'closed') return { ok: false, closed: true };
     S.sessionId = sid;
-    try { await createParticipant(); }
+    var resumed=false;
+    try { resumed=!!(await createParticipant()); }
     catch (e) { console.warn('[PFX] participant create failed', e); return { ok: false }; }
-    return { ok: true };
+    return { ok: true, resumed:resumed };
   }
 
   // Create (or refresh) this player's participant document, tagged with the
@@ -683,7 +690,8 @@
       payload.name = platform.name || '';
       payload.email = platform.email || '';
     }
-    await fb.F.setDoc(fb.F.doc(fb.db, 'participants', S.user.uid), payload, { merge: true });
+    var existing=await fb.F.getDocFromServer(fb.F.doc(fb.db,'participants',S.user.uid));if(existing.exists()){S.participant=existing.data();S.revision=S.participant.resumeRevision||0;renderTopbar();return true;}
+    await writeParticipant(payload,{merge:true});
     S.participant = payload;
     renderTopbar();
   }
@@ -1049,7 +1057,7 @@
     if (!PREVIEW) {
       if (!fb || !S.user || S.offline) throw new Error('Registration requires a connection');
       payload.updatedAt = fb.F.serverTimestamp();
-      await fb.F.setDoc(fb.F.doc(fb.db, 'participants', S.user.uid), payload, { merge: true });
+      await writeParticipant( payload, { merge: true });
     }
     S.participant = Object.assign({}, S.participant, payload);
   }
@@ -1059,9 +1067,9 @@
   async function loadParticipant() {
     if (!fb || !S.user) return;
     try {
-      var snap = await fb.F.getDoc(fb.F.doc(fb.db, 'participants', S.user.uid));
-      if (snap.exists()) { S.participant = snap.data(); renderTopbar(); }
-    } catch (e) { /* ignore */ }
+      var snap = await fb.F.getDocFromServer(fb.F.doc(fb.db, 'participants', S.user.uid));
+      if (snap.exists()) { S.participant = snap.data(); S.revision=S.participant.resumeRevision||0; renderTopbar(); }
+    } catch (e) { throw e; }
   }
 
   // "Restart" — drop the current identity and reload to the welcome screen, where
@@ -1128,7 +1136,7 @@
     S.phase = 'main';
     if (!S.queue || !S.queue.length) {
       showOverlay(card(cfg.texts.mainTitle || 'Game phase', [el('p', { text: 'Preparing puzzles...' })]));
-      S.queue = await buildQueue(); S.mainIndex = 0; S.rounds = []; persistQueue();
+      S.queue = await buildQueue(); S.mainIndex = 0; S.rounds = []; await persistQueue();
     }
     var n = S.queue.length;
     showOverlay(card(cfg.texts.mainTitle || 'Game phase', [
@@ -1140,13 +1148,13 @@
   async function persistQueue() {
     if (!fb || !S.user) return;
     try {
-      await fb.F.setDoc(fb.F.doc(fb.db, 'participants', S.user.uid),
+      await writeParticipant(
         { puzzleOrder: S.queue.map(function (x) { return { id: x.id || null, diff: x.diff }; }), mainIndex: S.mainIndex, status: 'playing', updatedAt: fb.F.serverTimestamp() }, { merge: true });
-    } catch (e) { /* ignore */ }
+    } catch (e) { throw e; }
   }
   async function persistProgress() {
     if (!fb || !S.user) return;
-    try { await fb.F.setDoc(fb.F.doc(fb.db, 'participants', S.user.uid), { mainIndex: S.mainIndex, updatedAt: fb.F.serverTimestamp() }, { merge: true }); } catch (e) {}
+    try { await writeParticipant( { mainIndex: S.mainIndex, updatedAt: fb.F.serverTimestamp() }, { merge: true }); } catch (e) {}
   }
   // Rebuild the same queue a returning participant left off in (so a mid-game
   // reload continues rather than restarting puzzle 1 with a fresh random set).
@@ -1172,7 +1180,8 @@
     S.queue = q;
     S.mainIndex = (S.participant.mainIndex != null) ? S.participant.mainIndex : 0;
     if (S.mainIndex > S.queue.length) S.mainIndex = S.queue.length;
-    S.rounds = [];
+    var records=await fb.F.getDocs(fb.F.collection(fb.db,'participants',S.user.uid,'rounds'));
+    S.rounds=records.docs.map(function(d){return d.data();}).filter(function(r){return r.index<=S.mainIndex;}).sort(function(a,b){return a.index-b.index;});
     return true;
   }
   function runNextPuzzle() {
@@ -1191,26 +1200,29 @@
     // If anything throws here, recover by reloading (the resume flow continues
     // from this same puzzle) rather than leaving a frozen/blank board.
     try {
-      if (item.spec) window.PFGame.loadPuzzle(item.spec, lim);
+      var checkpoint=S.participant&&S.participant.currentRound;
+      if(simpHandoff()&&checkpoint&&checkpoint.index===S.roundIndex&&checkpoint.dataJson)window.PFGame.restoreCheckpoint(JSON.parse(checkpoint.dataJson));
+      else if (item.spec) window.PFGame.loadPuzzle(item.spec, lim);
       else window.PFGame.newGame(item.diff, lim);
       showGameSubmit('Submit portfolio & continue');
       clearRecover();   // this puzzle rendered fine — reset the auto-reload budget
     } catch (e) { recoverByReload('runNextPuzzle: ' + (e && e.message)); }
   }
-  function onMainRoundEnd(metrics) {
+  async function onMainRoundEnd(metrics) {
     window.PFGame._onRoundEnd = null;
     hideGameSubmit();
     var placements = window.PFGame.getPlacements();
     var rec = Object.assign({ puzzleId: S.currentPuzzleId, index: S.roundIndex }, metrics || {});
-    S.rounds.push(rec);
-    writeRound(rec, placements);
-    S.mainIndex += 1;
-    persistProgress();
+    try {if(simpHandoff())await writeParticipant({mainIndex:S.mainIndex+1,currentRound:null,updatedAt:fb.F.serverTimestamp()},{merge:true},Object.assign({},rec,{placementsJson:safeJson(placements||[]),endedAt:fb.F.serverTimestamp()}));else await writeRound(rec,placements);}
+    catch(error){showOverlay(card('Your result could not be saved',[el('p',{text:error.message}),el('button',{class:'pfx-btn',on:{click:function(){onMainRoundEnd(metrics);}}},['Retry saving'])]));return;}
+    S.rounds.push(rec);S.mainIndex+=1;if(!simpHandoff())persistProgress();
     // Show a results screen after EVERY puzzle. It always reports THIS puzzle's
     // own metrics (never an aggregate across puzzles). The last one leads to the
     // survey; the others continue to the next puzzle.
     setTimeout(function () { try { showRoundStats(rec); } catch (e) { recoverByReload('showRoundStats: ' + (e && e.message)); } }, 350);
   }
+  var lastCheckpoint='';
+  setInterval(function(){if(!simpHandoff()||S.phase!=='main'||!S.user||!fb||!window.PFGame||!document.body.classList.contains('pf-playing'))return;var data=window.PFGame.checkpoint();if(!data)return;var value={index:S.roundIndex,dataJson:JSON.stringify(data)},serialized=JSON.stringify(value);if(serialized===lastCheckpoint)return;lastCheckpoint=serialized;writeParticipant({currentRound:value,updatedAt:fb.F.serverTimestamp()},{merge:true}).catch(function(error){showOverlay(card('Your progress could not be saved',[el('p',{text:error.message})]));});},1500);
   // The metrics breakdown grid, shared by the per-puzzle and final summary screens.
   function statsGrid(o) {
     var vpr = (o.cost > 0) ? (o.value / o.cost) : null;
@@ -1277,7 +1289,7 @@
     var coverage = totalCells ? Math.round(totalPlaced / totalCells * 100) : 0;
     var totalTime = sum(function (r) { return r.time; });
     if (fb && S.user) {
-      try { fb.F.setDoc(fb.F.doc(fb.db, 'participants', S.user.uid), { status: 'survey', stats: { totalNet: totalNet, coverage: coverage, totalTime: totalTime }, updatedAt: fb.F.serverTimestamp() }, { merge: true }); } catch (e) {}
+      try { writeParticipant( { status: 'survey', stats: { totalNet: totalNet, coverage: coverage, totalTime: totalTime }, updatedAt: fb.F.serverTimestamp() }, { merge: true }); } catch (e) {}
     }
     logEvent('stats_shown', { totalNet: totalNet, coverage: coverage, totalTime: totalTime });
   }
@@ -1401,7 +1413,7 @@
         } catch (fnErr) {
           await fb.F.setDoc(fb.F.doc(fb.db, 'participants', S.user.uid, 'survey', 'answers'),
             { answers: answers, completedAt: fb.F.serverTimestamp() }, { merge: true });
-          await fb.F.setDoc(fb.F.doc(fb.db, 'participants', S.user.uid), { status: 'done', updatedAt: fb.F.serverTimestamp() }, { merge: true });
+          await writeParticipant( { status: 'done', updatedAt: fb.F.serverTimestamp() }, { merge: true });
         }
         logEvent('survey_submit', { count: Object.keys(answers).length });
         showThankYou();
@@ -1432,7 +1444,7 @@
     var st = S.participant && S.participant.status;
     if (st === 'done') return showThankYou();
     if (st === 'survey') return showSurvey();
-    if (st === 'playing') { try { await restoreQueue(); } catch (e) {} return startMain(); }
+    if (st === 'playing') { try { if(!await restoreQueue())throw Error('Saved puzzle order is unavailable.'); return await startMain(); } catch (e) {showOverlay(card('Your saved progress could not be opened',[el('p',{text:'Reconnect and reload. Your existing results have been kept.'})]));return;} }
     // 'joined' (or anything pre-main): resume into the game if they already
     // registered, otherwise restart the training lead-in (which routes on to
     // registration or straight to the main game per regEnabled()).
@@ -1612,10 +1624,11 @@
     if (inited) return; inited = true;
     injectStyles();
     if (PREVIEW) return startPreview();
+    if(new URLSearchParams(location.search).has('simpLaunch')&&!simpHandoff()){showOverlay(card('Platform launch expired',[el('p',{text:'Return to the Simulation Platform and launch PortfolioFit again. Your saved work has been kept.'})]));return;}
     showOverlay(card('Loading…', [el('p', { text: 'Connecting…' })]));
     // Watchdog: if boot stalls (e.g. the SDK import or auth never resolves) and we
     // are still on the Loading screen, reload once rather than sit on a blank page.
-    var bootWatch = setTimeout(function () { recoverByReload('boot stalled'); }, 16000);
+    var bootWatch = setTimeout(function () { recoverByReload('boot stalled'); }, simpHandoff()?75000:16000);
 
     try { await initFirebase(); }
     catch (e) { clearTimeout(bootWatch); console.warn('[PFX] Firebase init failed; offline', e); return startOffline(); }
@@ -1625,11 +1638,18 @@
     // An admin signed in on this device should not hijack the public flow.
     if (u && u.email === ADMIN_EMAIL) { try { await fb.A.signOut(fb.auth); } catch (e) {} u = null; }
     // No persisted user → sign in anonymously so config/sessions are readable.
-    if (!u) {
+    if (!u&&!(simpHandoff()&&(urlSession()||simpHandoff().session))) {
       try { u = (await fb.A.signInAnonymously(fb.auth)).user; }
       catch (e) { clearTimeout(bootWatch); console.warn('[PFX] anonymous sign-in unavailable; offline', e); return startOffline(); }
     }
+    if (simpHandoff()&&(urlSession()||simpHandoff().session)) {
+      try { if(!window.SimpResume)throw Error('The platform resume service did not load. Reload this page.');
+        var savedIdentity=await SimpResume.token({simulation:'portfoliofit',project:FIREBASE_CONFIG.projectId,session:urlSession()||simpHandoff().session});
+        u=(await fb.A.signInWithCustomToken(fb.auth,savedIdentity.customToken)).user;
+      } catch(error) { clearTimeout(bootWatch);showOverlay(card('Your saved session could not be opened',[el('p',{text:error.message}),el('button',{class:'pfx-btn',on:{click:function(){location.reload();}}},['Try again'])]));return; }
+    }
     S.user = u;
+    if(simpHandoff()&&!urlSession()&&!simpHandoff().session){clearTimeout(bootWatch);await loadConfig(null);showWelcome();return;}
     clearTimeout(bootWatch);   // booted successfully
     clearRecover();            // healthy boot — reset the auto-reload budget
     enableLayoutCustomize();
@@ -1637,10 +1657,11 @@
     // Returning player who already joined a session → reload that session's
     // config and resume. A record with no sessionId (legacy/anonymous) is NOT
     // resumed: they must (re-)enter an active session code on the welcome screen.
-    await loadParticipant();
+    try { await loadParticipant(); } catch(error) { showOverlay(card('Your progress could not be loaded',[el('p',{text:'Please reconnect and reload. Your saved work has been kept.'})]));return; }
     if (S.participant && S.participant.status && S.participant.sessionId) {
       S.sessionId = S.participant.sessionId;
-      await loadConfig(S.sessionId);
+      var reopened=await loadConfig(S.sessionId);
+      if(!reopened.ok||reopened.status==='closed'){showOverlay(card('Session closed',[el('p',{text:'Your saved work has been kept. This session is closed to further play.'})]));return;}
       renderTopbar();
       return resumeFlow();
     }
